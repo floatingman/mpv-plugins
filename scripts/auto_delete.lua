@@ -2,7 +2,10 @@
 -- Remove the played file when playback ends, if AT LEAST `percent` of it was
 -- actually watched (accumulated playback time; seeks excluded), and only while
 -- the feature is enabled. Moves to OS trash by default (trash=yes) or deletes
--- permanently (trash=no). Toggle at runtime with Alt+x (OSD feedback).
+-- permanently (trash=no). When the OS trash is unusable (typical on network
+-- mounts, where GIO requires a $topdir/.Trash-$uid owned by the current user),
+-- moves into a fallback .Trash-<uid> folder on the same filesystem instead.
+-- Toggle at runtime with Alt+x (OSD feedback).
 -- Config: ~/.config/mpv/script-opts/auto_delete.conf
 
 local mp    = require 'mp'
@@ -81,13 +84,155 @@ local function run_cmd(args, stdin_data)
         args = args,
     })
     if res and res.error_string == "" and res.status == 0 then
-        return true, nil, nil
+        return true, nil, nil, res.stdout
     end
     local err_kind = res and res.error_string or "failed"
     local err = (res and ((res.stderr and res.stderr ~= "" and res.stderr)
         or (res.error_string and res.error_string ~= "" and res.error_string)
         or ("exit status " .. tostring(res.status)))) or "subprocess failed"
-    return false, err:gsub("%s+$", ""), err_kind
+    return false, err:gsub("%s+$", ""), err_kind, res and res.stdout or nil
+end
+
+-- Fallback trash for filesystems the OS trash cannot handle: a .Trash-<uid>
+-- folder with the standard info/ + files/ layout inside the highest writable
+-- directory on the file's own filesystem. The move stays an atomic rename
+-- (nothing is copied across filesystems), the original location is recorded in
+-- info/<name>.trashinfo the way GIO writes it, and the caller logs where the
+-- file went. Desktop trash apps do not list these folders, but the recorded
+-- Path= makes manual recovery possible.
+local fallback_uid = nil
+
+local function abs_path(path)
+    if path:sub(1, 1) == "/" then return path end
+    return utils.join_path(utils.getcwd(), path)
+end
+
+-- Root-first list of the directories containing `path`: { "/", "/mnt", ... }.
+local function ancestors(path)
+    local list = { "/" }
+    local dir = (utils.split_path(abs_path(path))):gsub("/+$", "")
+    for comp in dir:gmatch("[^/]+") do
+        list[#list + 1] = (list[#list] == "/" and "/" or list[#list] .. "/") .. comp
+    end
+    return list
+end
+
+-- Root-first trash directories usable without copying across filesystems: the
+-- home trash when the file lives on the home filesystem (GIO's own rule),
+-- otherwise .Trash-<uid> in every directory from the mount point (the highest
+-- ancestor on the parent directory's device, the same boundary GIO uses) down
+-- to the file's directory.
+local function trash_candidates(path)
+    local dirs = ancestors(path)
+    local home = os.getenv("HOME")
+    local xdg  = os.getenv("XDG_DATA_HOME")
+    local home_trash = home and home ~= ""
+        and ((xdg and xdg ~= "" and xdg or home .. "/.local/share") .. "/Trash") or nil
+    local argv = { "stat", "--format=%d", "--", dirs[#dirs] }
+    if home_trash then argv[#argv + 1] = home end
+    for _, d in ipairs(dirs) do argv[#argv + 1] = d end
+    local ok, err, _, out = run_cmd(argv)
+    if not ok then return nil, "cannot locate a trash directory: " .. tostring(err) end
+    local dev = {}
+    for line in out:gmatch("[^\n]+") do dev[#dev + 1] = line end
+    local base = home_trash and 2 or 1  -- dev[] index offset of dirs[1]
+    if home_trash and dev[1] == dev[2] then
+        return { home_trash }
+    end
+    if not fallback_uid then
+        local ok2, _, _, uid = run_cmd({ "id", "-u" })
+        if ok2 and uid then
+            uid = (uid:gsub("%s+$", ""))
+            if uid ~= "" then fallback_uid = uid end
+        end
+    end
+    if not fallback_uid then return nil, "cannot determine the current uid" end
+    local top
+    for i = 1, #dirs do
+        if dev[base + i] == dev[1] then top = i break end
+    end
+    local list = {}
+    for i = top or 1, #dirs do
+        list[#list + 1] = dirs[i] .. "/.Trash-" .. fallback_uid
+    end
+    return list
+end
+
+-- GIO's collision scheme: "name", then "name.2", ... inserted before the
+-- extension (everything from the first dot, as in GIO's get_unique_filename).
+local function unique_name(dir, name)
+    if utils.file_info(dir .. "/" .. name) == nil then return name end
+    local stem, ext = name:match("^(.-)(%..*)$")
+    stem, ext = stem or name, ext or ""
+    for n = 2, 9999 do
+        local cand = string.format("%s.%d%s", stem, n, ext)
+        if utils.file_info(dir .. "/" .. cand) == nil then return cand end
+    end
+    return tostring(os.time()) .. "-" .. name
+end
+
+-- Percent-encode like GIO's g_uri_escape_string(path, "/", FALSE): everything
+-- outside the unreserved set and "/" becomes %XX.
+local function uri_escape(s)
+    return (s:gsub("[^%w%-._~/]", function(c)
+        return string.format("%%%02X", c:byte())
+    end))
+end
+
+local function write_trashinfo(file, orig_path)
+    local f = io.open(file, "w")
+    if not f then return nil end
+    f:write("[Trash Info]\nPath=", uri_escape(orig_path),
+        "\nDeletionDate=", os.date("%Y-%m-%dT%H:%M:%S"), "\n")
+    f:close()
+    return true
+end
+
+-- A candidate is usable only when its files/ and info/ subdirs are actually
+-- writable: mkdir -p alone also succeeds inside a foreign-owned .Trash-<uid>
+-- (exactly the case GIO rejects), so probe-create and remove a file in each.
+local function usable(dir)
+    local files, info = dir .. "/files", dir .. "/info"
+    -- -m applies to the final component of each operand, so pass the container
+    -- itself too: everything freshly created here gets 0700, like GIO's
+    -- g_mkdir(..., 0700). Pre-existing foreign dirs are never chmod'ed.
+    local ok, err = run_cmd({ "mkdir", "-p", "-m", "700", "--", dir, files, info })
+    if not ok then return nil, err end
+    for _, p in ipairs({ files, info }) do
+        local f = io.open(p .. "/.mpv-probe", "w")
+        if not f then return nil, "cannot write inside " .. dir end
+        f:close()
+        os.remove(p .. "/.mpv-probe")
+    end
+    return true
+end
+
+local function fallback_trash(path)
+    local candidates, err = trash_candidates(path)
+    if not candidates then return nil, err end
+    local orig = abs_path(path)
+    local last
+    for _, dir in ipairs(candidates) do
+        local ok, uerr = usable(dir)
+        if ok then
+            local name = unique_name(dir .. "/files", orig:match("([^/\\]+)$") or "file")
+            local dest = dir .. "/files/" .. name
+            local ok2, rerr = os.rename(orig, dest)
+            if ok2 then
+                if not write_trashinfo(dir .. "/info/" .. name .. ".trashinfo", orig) then
+                    msg.warn("moved to " .. dest .. " but could not write its .trashinfo")
+                end
+                return true, dest
+            end
+            -- The rename is the move itself; when it fails no other candidate
+            -- directory could fix it (the problem is on the source side), and
+            -- continuing would only leave more empty folders behind.
+            return nil, "cannot move into " .. dir .. ": " .. tostring(rerr)
+        end
+        last = uerr
+    end
+    return nil, "no writable trash directory on the filesystem of " .. orig
+        .. " (" .. tostring(last) .. ")"
 end
 
 local function move_to_trash(path)
@@ -118,14 +263,27 @@ local function move_to_trash(path)
         return ok, err
     else
         local ok, err, kind = run_cmd({ "gio", "trash", "--", path })
-        if ok or kind ~= "init" then
-            return ok, err
+        if ok then
+            return true
         end
-        local ok2, err2, kind2 = run_cmd({ "trash-put", "--", path })
-        if ok2 or kind2 ~= "init" then
-            return ok2, err2
+        local failed = { tostring(err) }  -- gio's stderr is self-labeled
+        if kind == "init" then  -- gio not installed, try trash-put
+            local ok2, err2 = run_cmd({ "trash-put", "--", path })
+            if ok2 then
+                return true
+            end
+            failed[#failed + 1] = tostring(err2)
         end
-        return false, "neither 'gio' nor 'trash-put' found on PATH"
+        -- The OS trash is unavailable (typical on network mounts: GIO wants
+        -- $topdir/.Trash-$uid and rejects it when it exists but belongs to
+        -- another uid). Keep the safety net with a trash folder on the same
+        -- filesystem instead of giving up or deleting permanently.
+        local ok3, dest = fallback_trash(path)
+        if ok3 then
+            return true, dest
+        end
+        failed[#failed + 1] = "fallback: " .. tostring(dest)
+        return false, table.concat(failed, "; ")
     end
 end
 
@@ -150,7 +308,8 @@ mp.register_event("end-file", function(ev)
             ok, err = os.remove(cur_path)
         end
         if ok then
-            msg.info(past .. ": " .. cur_path)
+            -- err carries the destination when the fallback trash was used.
+            msg.info(past .. ": " .. cur_path .. (err and (" -> " .. err) or ""))
             mp.osd_message("auto-delete: " .. past .. " " .. (cur_path:match("([^/\\]+)$") or cur_path))
         else
             msg.error(action .. " failed for " .. cur_path .. ": " .. tostring(err))
