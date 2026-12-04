@@ -119,25 +119,30 @@ end
 
 -- Root-first trash directories usable without copying across filesystems: the
 -- home trash when the file lives on the home filesystem (GIO's own rule),
--- otherwise .Trash-<uid> in every directory from the mount point (the highest
--- ancestor on the parent directory's device, the same boundary GIO uses) down
--- to the file's directory.
+-- otherwise .Trash-<uid> in every ancestor directory on the same device as the
+-- file's directory (the mount boundary GIO uses), highest first.
 local function trash_candidates(path)
     local dirs = ancestors(path)
     local home = os.getenv("HOME")
     local xdg  = os.getenv("XDG_DATA_HOME")
     local home_trash = home and home ~= ""
         and ((xdg and xdg ~= "" and xdg or home .. "/.local/share") .. "/Trash") or nil
-    local argv = { "stat", "--format=%d", "--", dirs[#dirs] }
-    if home_trash then argv[#argv + 1] = home end
+    -- -L: devices must come from the directories the path resolves to, not
+    -- from a symlink component sitting on it (stat lstat()s by default).
+    local argv = { "stat", "-L", "--format=%d", "--", dirs[#dirs] }
     for _, d in ipairs(dirs) do argv[#argv + 1] = d end
     local ok, err, _, out = run_cmd(argv)
     if not ok then return nil, "cannot locate a trash directory: " .. tostring(err) end
     local dev = {}
     for line in out:gmatch("[^\n]+") do dev[#dev + 1] = line end
-    local base = home_trash and 2 or 1  -- dev[] index offset of dirs[1]
-    if home_trash and dev[1] == dev[2] then
-        return { home_trash }
+    -- The home trash sits on the file's filesystem only when the Trash
+    -- directory itself does: XDG_DATA_HOME may point anywhere, and a missing
+    -- Trash dir just means no home branch. Stat it separately for both.
+    if home_trash then
+        local ok2, _, _, out2 = run_cmd({ "stat", "-L", "--format=%d", "--", home_trash })
+        if ok2 and dev[1] == (out2:gsub("%s+$", "")) then
+            return { home_trash }
+        end
     end
     if not fallback_uid then
         local ok2, _, _, uid = run_cmd({ "id", "-u" })
@@ -147,28 +152,18 @@ local function trash_candidates(path)
         end
     end
     if not fallback_uid then return nil, "cannot determine the current uid" end
-    local top
-    for i = 1, #dirs do
-        if dev[base + i] == dev[1] then top = i break end
-    end
+    -- Per-directory device filter instead of a single boundary index: a
+    -- symlinked component can leave ancestors on another filesystem even
+    -- below the nominal boundary, and a wrong-device candidate could only
+    -- fail its move with a cross-device error. dev[1] is the parent (the
+    -- first operand), so dirs[i]'s device sits at dev[i + 1].
     local list = {}
-    for i = top or 1, #dirs do
-        list[#list + 1] = dirs[i] .. "/.Trash-" .. fallback_uid
+    for i = 1, #dirs do
+        if dev[i + 1] == dev[1] then
+            list[#list + 1] = dirs[i] .. "/.Trash-" .. fallback_uid
+        end
     end
     return list
-end
-
--- GIO's collision scheme: "name", then "name.2", ... inserted before the
--- extension (everything from the first dot, as in GIO's get_unique_filename).
-local function unique_name(dir, name)
-    if utils.file_info(dir .. "/" .. name) == nil then return name end
-    local stem, ext = name:match("^(.-)(%..*)$")
-    stem, ext = stem or name, ext or ""
-    for n = 2, 9999 do
-        local cand = string.format("%s.%d%s", stem, n, ext)
-        if utils.file_info(dir .. "/" .. cand) == nil then return cand end
-    end
-    return tostring(os.time()) .. "-" .. name
 end
 
 -- Percent-encode like GIO's g_uri_escape_string(path, "/", FALSE): everything
@@ -180,17 +175,25 @@ local function uri_escape(s)
 end
 
 local function write_trashinfo(file, orig_path)
-    local f = io.open(file, "w")
-    if not f then return nil end
-    f:write("[Trash Info]\nPath=", uri_escape(orig_path),
+    local f, err = io.open(file, "w")
+    if not f then return nil, tostring(err or "cannot open " .. file) end
+    local ok, werr = f:write("[Trash Info]\nPath=", uri_escape(orig_path),
         "\nDeletionDate=", os.date("%Y-%m-%dT%H:%M:%S"), "\n")
-    f:close()
+    if not ok then
+        f:close()
+        return nil, tostring(werr or "write failed: " .. file)
+    end
+    ok, err = f:close()  -- buffered data can fail only at close
+    if not ok then return nil, tostring(err or "close failed: " .. file) end
     return true
 end
 
 -- A candidate is usable only when its files/ and info/ subdirs are actually
 -- writable: mkdir -p alone also succeeds inside a foreign-owned .Trash-<uid>
--- (exactly the case GIO rejects), so probe-create and remove a file in each.
+-- (exactly the case GIO rejects), so probe-create and remove a directory in
+-- each. mkdir is an exclusive create that fails on any existing name without
+-- following it, so a planted .mpv-probe symlink can never redirect (let alone
+-- truncate) something outside the trash.
 local function usable(dir)
     local files, info = dir .. "/files", dir .. "/info"
     -- -m applies to the final component of each operand, so pass the container
@@ -198,11 +201,13 @@ local function usable(dir)
     -- g_mkdir(..., 0700). Pre-existing foreign dirs are never chmod'ed.
     local ok, err = run_cmd({ "mkdir", "-p", "-m", "700", "--", dir, files, info })
     if not ok then return nil, err end
+    local tag = tostring(os.time()) .. "-"
+        .. string.format("%d", math.floor((os.clock() % 1) * 1e6))
     for _, p in ipairs({ files, info }) do
-        local f = io.open(p .. "/.mpv-probe", "w")
-        if not f then return nil, "cannot write inside " .. dir end
-        f:close()
-        os.remove(p .. "/.mpv-probe")
+        local probe = p .. "/.mpv-probe-" .. tag
+        local ok2 = run_cmd({ "mkdir", probe })
+        if not ok2 then return nil, "cannot write inside " .. dir end
+        os.remove(probe)  -- remove(3) rmdir's our own empty probe dir
     end
     return true
 end
@@ -215,19 +220,39 @@ local function fallback_trash(path)
     for _, dir in ipairs(candidates) do
         local ok, uerr = usable(dir)
         if ok then
-            local name = unique_name(dir .. "/files", orig:match("([^/\\]+)$") or "file")
-            local dest = dir .. "/files/" .. name
-            local ok2, rerr = os.rename(orig, dest)
-            if ok2 then
-                if not write_trashinfo(dir .. "/info/" .. name .. ".trashinfo", orig) then
-                    msg.warn("moved to " .. dest .. " but could not write its .trashinfo")
+            local files_dir = dir .. "/files"
+            local base_name = orig:match("([^/\\]+)$") or "file"
+            local stem, ext = base_name:match("^(.-)(%..*)$")
+            stem, ext = stem or base_name, ext or ""
+            -- No-replace move with collision retries in GIO's name.N.ext
+            -- scheme: os.rename would silently replace an entry another mpv
+            -- instance trashed under the same name, while mv -n leaves the
+            -- source in place when the name is taken underneath us.
+            local dest, name
+            for n = 1, 9999 do
+                local cand_name = n == 1 and base_name
+                    or string.format("%s.%d%s", stem, n, ext)
+                local cand = files_dir .. "/" .. cand_name
+                local ok2, merr = run_cmd({ "mv", "-n", "--", orig, cand })
+                if not ok2 then
+                    -- A failed mv after the probe is the move itself failing
+                    -- (not a collision); no other candidate directory fixes it.
+                    return nil, "cannot move into " .. dir .. ": " .. tostring(merr)
                 end
-                return true, dest
+                if utils.file_info(orig) == nil then
+                    dest, name = cand, cand_name
+                    break
+                end
             end
-            -- The rename is the move itself; when it fails no other candidate
-            -- directory could fix it (the problem is on the source side), and
-            -- continuing would only leave more empty folders behind.
-            return nil, "cannot move into " .. dir .. ": " .. tostring(rerr)
+            if not dest then
+                return nil, "cannot move into " .. dir .. ": no free name after 9999 collisions"
+            end
+            local ok4, terr = write_trashinfo(dir .. "/info/" .. name .. ".trashinfo", orig)
+            if not ok4 then
+                msg.warn("moved to " .. dest .. " but could not write its .trashinfo: "
+                    .. tostring(terr))
+            end
+            return true, dest
         end
         last = uerr
     end
