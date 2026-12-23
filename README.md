@@ -40,3 +40,37 @@ Per-launch override example:
 ```bash
 mpv --script-opts=auto_delete-enabled=yes,auto_delete-percent=50 video.mp4
 ```
+
+### `cleanmedia_timeline`
+
+Marks the sections a [cleanmedia](https://github.com/MikeBlom/cleanmedia) scan flagged (profanity, nudity, violence) on the OSC timeline, one color per category.
+
+- **Input:** the scan sidecar `<video stem>.cleanmedia.json` next to the playing file (written by `cleanmedia scan`). When playing a rendered `<stem> (Clean).<ext>`, the original's `<stem>.cleanmedia.json` is used (`clean_fallback=yes`). URLs/streams are ignored.
+- **Display:** the script publishes the sections and the OSC draws them. On every file load and toggle it broadcasts `script-message cleanmedia-ranges <json>` with `{"alpha": 0-255, "ranges": [{"start": <sec>, "end": <sec>, "color": "<BBGGRR>"}]}`, and re-sends it when any script sends `script-message cleanmedia-ranges-request`. An OSC must handle that message to draw the bands (the author's ModernX build does, via `render_cleanmedia_ranges`); an unmodified OSC shows nothing.
+- **Toggles:** `c` shows/hides all sections; `Alt+p`, `Alt+n`, `Alt+v` show/hide profanity, nudity, violence, each with an OSD summary. Rebind in `input.conf` with:
+  ```
+  c     script-binding cleanmedia_timeline/toggle-timeline
+  alt+p script-binding cleanmedia_timeline/toggle-profanity
+  alt+n script-binding cleanmedia_timeline/toggle-nudity
+  alt+v script-binding cleanmedia_timeline/toggle-violence
+  ```
+
+#### Configuration (`script-opts/cleanmedia_timeline.conf`)
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `yes` | Show sections when a sidecar is found (`c` toggles at runtime). |
+| `show_profanity` | `yes` | Show profanity sections (`Alt+p`). |
+| `show_nudity` | `yes` | Show nudity sections (`Alt+n`). |
+| `show_violence` | `yes` | Show violence sections (`Alt+v`). |
+| `color_profanity` | `FFC107` | Band color, `RRGGBB` hex (leading `#` optional). |
+| `color_nudity` | `FF4FD8` | Band color, `RRGGBB` hex. |
+| `color_violence` | `FF3B30` | Band color, `RRGGBB` hex. |
+| `alpha` | `48` | Band transparency, `0` (opaque) to `255` (invisible). |
+| `clean_fallback` | `yes` | For `<stem> (Clean).<ext>`, also use `<stem>.cleanmedia.json`. |
+
+Per-launch override example:
+
+```bash
+mpv --script-opts=cleanmedia_timeline-show_nudity=no,cleanmedia_timeline-alpha=96 video.mkv
+```
